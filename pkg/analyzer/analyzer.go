@@ -52,83 +52,65 @@ func newNilNil() *nilNil {
 	}
 }
 
-var funcAndReturns = []ast.Node{
-	(*ast.FuncDecl)(nil),
-	(*ast.FuncLit)(nil),
-	(*ast.ReturnStmt)(nil),
-}
-
 func (n *nilNil) run(pass *analysis.Pass) (any, error) {
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	var fs funcTypeStack
-	insp.Nodes(funcAndReturns, func(node ast.Node, push bool) (proceed bool) {
-		switch v := node.(type) {
-		case *ast.FuncLit:
-			if push {
-				fs.Push(v.Type)
-			} else {
-				fs.Pop()
-			}
-
-		case *ast.FuncDecl:
-			if push {
-				fs.Push(v.Type)
-			} else {
-				fs.Pop()
-			}
-
-		case *ast.ReturnStmt:
-			ft := fs.Top() // Current function.
-
-			if !push {
-				return false
-			}
-			if len(v.Results) < 2 {
-				return false
-			}
-			if (ft == nil) || (ft.Results == nil) || (len(ft.Results.List) != len(v.Results)) {
-				// Unreachable.
-				return false
-			}
-
-			lastIdx := len(ft.Results.List) - 1
-			if n.onlyTwo {
-				lastIdx = 1
-			}
-
-			lastFtRes := ft.Results.List[lastIdx]
-			if !implementsError(pass.TypesInfo.TypeOf(lastFtRes.Type)) {
-				return false
-			}
-
-			retErr := v.Results[lastIdx]
-			for i := range lastIdx {
-				retVal := v.Results[i]
-
-				zv, ok := n.isDangerNilType(pass.TypesInfo.TypeOf(ft.Results.List[i].Type))
-				if !ok {
-					continue
-				}
-
-				if ((zv == zeroValueNil) && isNil(pass, retVal) && isNil(pass, retErr)) ||
-					((zv == zeroValueZero) && isZero(retVal) && isNil(pass, retErr)) {
-					pass.Reportf(v.Pos(), nilNilReportMsg)
-					return false
-				}
-
-				if n.detectOpposite && (((zv == zeroValueNil) && !isNil(pass, retVal) && !isNil(pass, retErr)) ||
-					((zv == zeroValueZero) && !isZero(retVal) && !isNil(pass, retErr))) {
-					pass.Reportf(v.Pos(), notNilNotNilReportMsg)
-					return false
-				}
-			}
+	for cursor := range insp.Root().Preorder((*ast.ReturnStmt)(nil)) {
+		v := cursor.Node().(*ast.ReturnStmt)
+		if len(v.Results) < 2 || (n.onlyTwo && len(v.Results) != 2) {
+			continue
 		}
 
-		return true
-	})
+		sig := enclosingSignature(pass, cursor)
+		if sig == nil || sig.Results().Len() != len(v.Results) {
+			continue
+		}
+
+		lastIdx := len(v.Results) - 1
+		if !implementsError(sig.Results().At(lastIdx).Type()) {
+			continue
+		}
+
+		retErr := v.Results[lastIdx]
+		for i := range lastIdx {
+			retVal := v.Results[i]
+
+			zv, ok := n.isDangerNilType(sig.Results().At(i).Type())
+			if !ok {
+				continue
+			}
+
+			if ((zv == zeroValueNil) && isNil(pass, retVal) && isNil(pass, retErr)) ||
+				((zv == zeroValueZero) && isZero(retVal) && isNil(pass, retErr)) {
+				pass.Reportf(v.Pos(), nilNilReportMsg)
+				break
+			}
+
+			if n.detectOpposite && (((zv == zeroValueNil) && !isNil(pass, retVal) && !isNil(pass, retErr)) ||
+				((zv == zeroValueZero) && !isZero(retVal) && !isNil(pass, retErr))) {
+				pass.Reportf(v.Pos(), notNilNotNilReportMsg)
+				break
+			}
+		}
+	}
 
 	return nil, nil //nolint:nilnil // Integration interface of analysis.Analyzer.
+}
+
+func enclosingSignature(pass *analysis.Pass, cursor inspector.Cursor) *types.Signature {
+	for parent := range cursor.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)) {
+		switch v := parent.Node().(type) {
+		case *ast.FuncDecl:
+			if fn, ok := pass.TypesInfo.Defs[v.Name].(*types.Func); ok {
+				return fn.Signature()
+			}
+		case *ast.FuncLit:
+			sig, _ := pass.TypesInfo.TypeOf(v).(*types.Signature)
+			return sig
+		}
+		return nil
+	}
+	return nil
 }
 
 type zeroValue int
@@ -172,8 +154,7 @@ func (n *nilNil) isDangerNilType(t types.Type) (zeroValue, bool) {
 var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 
 func implementsError(t types.Type) bool {
-	_, ok := t.Underlying().(*types.Interface)
-	return ok && types.Implements(t, errorIface)
+	return t != nil && types.IsInterface(t) && types.Implements(t, errorIface)
 }
 
 func isNil(pass *analysis.Pass, e ast.Expr) bool {
