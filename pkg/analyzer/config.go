@@ -2,7 +2,7 @@ package analyzer
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -21,10 +21,6 @@ func newDefaultCheckedTypes() checkedTypes {
 const separator = ','
 
 type typeName string
-
-func (t typeName) S() string {
-	return string(t)
-}
 
 const (
 	ptrType       typeName = "ptr"
@@ -46,10 +42,10 @@ func (c checkedTypes) Contains(t typeName) bool {
 func (c checkedTypes) String() string {
 	result := make([]string, 0, len(c))
 	for t := range c {
-		result = append(result, t.S())
+		result = append(result, string(t))
 	}
 
-	sort.Strings(result)
+	slices.Sort(result)
 	return strings.Join(result, string(separator))
 }
 
@@ -59,7 +55,7 @@ func (c checkedTypes) Set(s string) error {
 		return nil
 	}
 
-	c.disableAll()
+	clear(c)
 	for _, t := range types {
 		switch tt := typeName(t); tt {
 		case ptrType, funcType, ifaceType, mapType, chanType, uintptrType, unsafeptrType:
@@ -70,10 +66,4 @@ func (c checkedTypes) Set(s string) error {
 	}
 
 	return nil
-}
-
-func (c checkedTypes) disableAll() {
-	for k := range c {
-		delete(c, k)
-	}
 }

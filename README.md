@@ -256,13 +256,15 @@ func (r *RateLimiter) Allow() bool {
 
 ## Assumptions
 
-- Linter only checks functions with two return arguments, the last of which implements `error`. To disable this behavior
-and enable linter for N returned values, use `--only-two=false` flag. 
+- Linter only checks functions with two return arguments, the last of which implements `error` and can be nil.
+  To disable the two-result restriction and enable linter for N returned values, use the `--only-two=false` flag.
 - Next types are checked:
-  * pointers (including `uinptr` and `unsafe.Pointer`), functions and interfaces (`panic: invalid memory address or nil pointer dereference`);
+  * pointers (including `uintptr` and `unsafe.Pointer`), functions and interfaces (`panic: invalid memory address or nil pointer dereference`);
   * maps (`panic: assignment to entry in nil map`);
   * channels (`fatal error: all goroutines are asleep - deadlock!`)
-- Only explicit nils (e.g. `return nil, nil` or `return nil, nil, ..., nil`) are supported.
+- Explicit nils, including typed nil conversions, and zero constants for `uintptr` are supported.
+  Nil concrete values assigned to an interface are treated as non-nil interface values.
+- A generic result is checked when every type in its constraint's type set has the same supported invalid value.
 
 ## Check Go 1.22.2 source code
 

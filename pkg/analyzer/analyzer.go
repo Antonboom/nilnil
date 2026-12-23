@@ -2,9 +2,8 @@ package analyzer
 
 import (
 	"go/ast"
-	"go/token"
+	"go/constant"
 	"go/types"
-	"strconv"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
@@ -52,83 +51,67 @@ func newNilNil() *nilNil {
 	}
 }
 
-var funcAndReturns = []ast.Node{
-	(*ast.FuncDecl)(nil),
-	(*ast.FuncLit)(nil),
-	(*ast.ReturnStmt)(nil),
-}
-
 func (n *nilNil) run(pass *analysis.Pass) (any, error) {
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 
-	var fs funcTypeStack
-	insp.Nodes(funcAndReturns, func(node ast.Node, push bool) (proceed bool) {
-		switch v := node.(type) {
-		case *ast.FuncLit:
-			if push {
-				fs.Push(v.Type)
-			} else {
-				fs.Pop()
-			}
-
-		case *ast.FuncDecl:
-			if push {
-				fs.Push(v.Type)
-			} else {
-				fs.Pop()
-			}
-
-		case *ast.ReturnStmt:
-			ft := fs.Top() // Current function.
-
-			if !push {
-				return false
-			}
-			if len(v.Results) < 2 {
-				return false
-			}
-			if (ft == nil) || (ft.Results == nil) || (len(ft.Results.List) != len(v.Results)) {
-				// Unreachable.
-				return false
-			}
-
-			lastIdx := len(ft.Results.List) - 1
-			if n.onlyTwo {
-				lastIdx = 1
-			}
-
-			lastFtRes := ft.Results.List[lastIdx]
-			if !implementsError(pass.TypesInfo.TypeOf(lastFtRes.Type)) {
-				return false
-			}
-
-			retErr := v.Results[lastIdx]
-			for i := range lastIdx {
-				retVal := v.Results[i]
-
-				zv, ok := n.isDangerNilType(pass.TypesInfo.TypeOf(ft.Results.List[i].Type))
-				if !ok {
-					continue
-				}
-
-				if ((zv == zeroValueNil) && isNil(pass, retVal) && isNil(pass, retErr)) ||
-					((zv == zeroValueZero) && isZero(retVal) && isNil(pass, retErr)) {
-					pass.Reportf(v.Pos(), nilNilReportMsg)
-					return false
-				}
-
-				if n.detectOpposite && (((zv == zeroValueNil) && !isNil(pass, retVal) && !isNil(pass, retErr)) ||
-					((zv == zeroValueZero) && !isZero(retVal) && !isNil(pass, retErr))) {
-					pass.Reportf(v.Pos(), notNilNotNilReportMsg)
-					return false
-				}
-			}
+	for cursor := range insp.Root().Preorder((*ast.ReturnStmt)(nil)) {
+		v := cursor.Node().(*ast.ReturnStmt)
+		if len(v.Results) < 2 || (n.onlyTwo && len(v.Results) != 2) {
+			continue
 		}
 
-		return true
-	})
+		sig := enclosingSignature(pass, cursor)
+		if sig == nil || sig.Results().Len() != len(v.Results) {
+			continue
+		}
+
+		lastIdx := len(v.Results) - 1
+		errType := sig.Results().At(lastIdx).Type()
+		if !types.Implements(errType, errorIface) || !types.AssignableTo(types.Typ[types.UntypedNil], errType) {
+			continue
+		}
+
+		errIsNil := isNil(pass, v.Results[lastIdx], errType)
+		for i := range lastIdx {
+			retVal := v.Results[i]
+			valType := sig.Results().At(i).Type()
+			zv, ok := n.isDangerNilType(valType)
+			if !ok {
+				continue
+			}
+
+			invalid := (zv == zeroValueNil && isNil(pass, retVal, valType)) ||
+				(zv == zeroValueZero && isZero(pass, retVal))
+
+			if invalid && errIsNil {
+				pass.Reportf(v.Pos(), nilNilReportMsg)
+				break
+			}
+
+			if n.detectOpposite && !invalid && !errIsNil {
+				pass.Reportf(v.Pos(), notNilNotNilReportMsg)
+				break
+			}
+		}
+	}
 
 	return nil, nil //nolint:nilnil // Integration interface of analysis.Analyzer.
+}
+
+func enclosingSignature(pass *analysis.Pass, cursor inspector.Cursor) *types.Signature {
+	for parent := range cursor.Enclosing((*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)) {
+		switch v := parent.Node().(type) {
+		case *ast.FuncDecl:
+			if fn, ok := pass.TypesInfo.Defs[v.Name].(*types.Func); ok {
+				return fn.Signature()
+			}
+		case *ast.FuncLit:
+			sig, _ := pass.TypesInfo.TypeOf(v).(*types.Signature)
+			return sig
+		}
+		return nil
+	}
+	return nil
 }
 
 type zeroValue int
@@ -139,7 +122,11 @@ const (
 )
 
 func (n *nilNil) isDangerNilType(t types.Type) (zeroValue, bool) {
-	switch v := types.Unalias(t).(type) {
+	if param, ok := types.Unalias(t).(*types.TypeParam); ok {
+		return n.dangerTypeParam(param)
+	}
+
+	switch v := t.Underlying().(type) {
 	case *types.Pointer:
 		return zeroValueNil, n.checkedTypes.Contains(ptrType)
 
@@ -162,42 +149,116 @@ func (n *nilNil) isDangerNilType(t types.Type) (zeroValue, bool) {
 		if v.Kind() == types.UnsafePointer {
 			return zeroValueNil, n.checkedTypes.Contains(unsafeptrType)
 		}
-
-	case *types.Named:
-		return n.isDangerNilType(v.Underlying())
 	}
 	return 0, false
 }
 
+func (n *nilNil) dangerTypeParam(param *types.TypeParam) (zeroValue, bool) {
+	var nilTerms, zeroTerms []*types.Term
+	for _, term := range typeSetBound(param.Constraint()) {
+		if zv, ok := n.isDangerNilType(term.Type()); ok {
+			if zv == zeroValueNil {
+				nilTerms = append(nilTerms, term)
+			} else {
+				zeroTerms = append(zeroTerms, term)
+			}
+		}
+	}
+	// Use go/types to account for intersections, including comparable constraints.
+	if satisfiesTerms(param, nilTerms) {
+		return zeroValueNil, true
+	}
+	if satisfiesTerms(param, zeroTerms) {
+		return zeroValueZero, true
+	}
+	return 0, false
+}
+
+// typeSetBound finds a finite superset of the structural terms of a constraint.
+// Any finite embedded type bounds an intersection. A union needs a bound for every term.
+func typeSetBound(t types.Type) []*types.Term {
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		for embedded := range u.EmbeddedTypes() {
+			if terms := typeSetBound(embedded); len(terms) > 0 {
+				return terms
+			}
+		}
+	case *types.Union:
+		var terms []*types.Term
+		for term := range u.Terms() {
+			if types.IsInterface(term.Type()) {
+				bound := typeSetBound(term.Type())
+				if len(bound) == 0 {
+					return nil
+				}
+				terms = append(terms, bound...)
+			} else {
+				terms = append(terms, term)
+			}
+		}
+		return terms
+	default:
+		return []*types.Term{types.NewTerm(false, t)}
+	}
+	return nil
+}
+
+func satisfiesTerms(param *types.TypeParam, terms []*types.Term) bool {
+	if len(terms) == 0 {
+		return false
+	}
+	constraint := types.NewInterfaceType(nil, []types.Type{types.NewUnion(terms)}).Complete()
+	return types.Satisfies(param, constraint)
+}
+
 var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
 
-func implementsError(t types.Type) bool {
-	_, ok := t.Underlying().(*types.Interface)
-	return ok && types.Implements(t, errorIface)
+func isNil(pass *analysis.Pass, e ast.Expr, target types.Type) bool {
+	e = ast.Unparen(e)
+	tv := pass.TypesInfo.Types[e]
+	if tv.IsNil() {
+		return true
+	}
+	if tv.Type == nil || !types.AssignableTo(types.Typ[types.UntypedNil], tv.Type) {
+		return false
+	}
+
+	// An interface containing a typed nil concrete value is non-nil.
+	if isRuntimeInterface(target) && !isRuntimeInterface(tv.Type) {
+		return false
+	}
+
+	if arg := conversionArg(pass, e); arg != nil {
+		return isNil(pass, arg, tv.Type)
+	}
+	return false
 }
 
-func isNil(pass *analysis.Pass, e ast.Expr) bool {
-	i, ok := e.(*ast.Ident)
-	if !ok {
-		return false
-	}
-
-	_, ok = pass.TypesInfo.ObjectOf(i).(*types.Nil)
-	return ok
+func isRuntimeInterface(t types.Type) bool {
+	_, param := types.Unalias(t).(*types.TypeParam)
+	return !param && types.IsInterface(t)
 }
 
-func isZero(e ast.Expr) bool {
-	bl, ok := e.(*ast.BasicLit)
-	if !ok {
-		return false
-	}
-	if bl.Kind != token.INT {
-		return false
+func isZero(pass *analysis.Pass, e ast.Expr) bool {
+	e = ast.Unparen(e)
+	tv := pass.TypesInfo.Types[e]
+	if tv.Value != nil {
+		return constant.Sign(tv.Value) == 0
 	}
 
-	v, err := strconv.ParseInt(bl.Value, 0, 64)
-	if err != nil {
-		return false
+	// A conversion involving a type parameter may be non-constant even when its argument is zero.
+	if tv.Type != nil && types.AssignableTo(types.Typ[types.UntypedInt], tv.Type) {
+		if arg := conversionArg(pass, e); arg != nil {
+			return isZero(pass, arg)
+		}
 	}
-	return v == 0
+	return false
+}
+
+func conversionArg(pass *analysis.Pass, e ast.Expr) ast.Expr {
+	if call, ok := e.(*ast.CallExpr); ok && len(call.Args) == 1 && pass.TypesInfo.Types[call.Fun].IsType() {
+		return call.Args[0]
+	}
+	return nil
 }
